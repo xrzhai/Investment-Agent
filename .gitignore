@@ -8,6 +8,7 @@ credentials/
 # Local runtime state
 .hermes/
 .claude/
+.agents/
 .vscode/
 .venv/
 uv.lock
