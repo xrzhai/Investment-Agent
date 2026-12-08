@@ -83,17 +83,23 @@ SQLite 保存适合事务处理的结构事实，例如持仓、现金、期权�
 ```bash
 python scripts/refresh_quotes.py              # 拉价 + 落库；估值完整时自动记录当日快照
 python scripts/twr_report.py                  # 时间加权收益摘要
+python scripts/realized_pnl.py --start 2026-01-01 --end 2026-12-31  # 已实现盈亏，日期含首尾
 ```
 
 ```python
-from harness.portfolio import PortfolioService, PortfolioStore
+from harness.portfolio import PortfolioService, PortfolioStore, summarize_realized_pnl
 from harness.settings import HarnessPaths
 
 paths = HarnessPaths.discover()
 store = PortfolioStore(paths=paths)
 service = PortfolioService(store, paths=paths)
 state = service.get_state()        # 组合估值
+pnl = summarize_realized_pnl(store)  # 已实现盈亏明细及按标的和币种汇总
 ```
+
+合并收取的交易费用可在记录现金流时传入 `trade_fee_execution_refs`。已有现金流可用
+`store.annotate_trade_fees(cashflow_ref=..., execution_refs=[...])` 追加标注。汇总会按现金流
+日期单列这笔费用，并计入对应币种的股票合计。
 
 ## 隐私
 
