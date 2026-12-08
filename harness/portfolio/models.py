@@ -198,6 +198,7 @@ class TradeResult(BaseModel):
     new_quantity: float
     new_avg_cost: float | None
     closed: bool
+    realized_pnl_local: float | None = None
 
 
 class SnapshotRecord(BaseModel):

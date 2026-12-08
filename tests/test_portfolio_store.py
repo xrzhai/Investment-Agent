@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+from harness.portfolio import summarize_realized_pnl
 from harness.portfolio.store import PortfolioStore
 
 
@@ -98,6 +99,11 @@ def test_short_put_assignment_updates_contract_position_and_cash(tmp_path):
     event_types = [event.event_type for event in store.list_events()]
     assert event_types[0] == "option_assigned"
     assert set(event_types) == {"option_assigned", "option_opened", "position_baseline"}
+    report = summarize_realized_pnl(store, start=date(2026, 9, 18), end=date(2026, 9, 18))
+    assert report.option_premiums_by_currency == {"USD": 100}
+    assert report.option_premiums[0].contract_id == contract_id
+    assert report.stock_pnl_after_fees_by_currency == {}
+    assert summarize_realized_pnl(store, end=date(2026, 9, 17)).option_premiums == []
 
 
 def test_quote_observation_preserves_source_and_as_of(tmp_path):
@@ -330,3 +336,147 @@ def test_non_base_cashflow_requires_event_time_conversion(tmp_path):
             description="missing FX",
             cashflow_ref="cashflow-missing-fx",
         )
+
+
+def test_realized_pnl_uses_buy_fees_and_pre_sale_cost_through_full_exit(tmp_path):
+    store = PortfolioStore(db_path=tmp_path / "portfolio.db")
+    buy = store.record_trade(
+        symbol="ABC", side="buy", quantity=10, price=20, fees=5,
+        decision_ref="decision", execution_ref="buy", adjust_cash_position=False,
+    )
+    assert buy.new_avg_cost == 20.5
+    assert buy.realized_pnl_local is None
+    assert "realized_pnl_local" not in store.list_events()[0].payload
+
+    for ref, quantity, price, fees, expected in (
+        ("partial-1", 3, 23, 1, 6.5),
+        ("partial-2", 2, 19, 0.5, -3.5),
+        ("full-exit", 5, 22, 2, 5.5),
+    ):
+        sale = store.record_trade(
+            symbol="ABC", side="sell", quantity=quantity, price=price, fees=fees,
+            decision_ref="decision", execution_ref=ref, adjust_cash_position=False,
+        )
+        payload = next(event.payload for event in store.list_events() if event.event_id == sale.event_id)
+        assert payload["avg_cost_before"] == 20.5
+        assert payload["realized_pnl_local"] == sale.realized_pnl_local == expected
+        assert sale.new_avg_cost == (None if ref == "full-exit" else 20.5)
+
+    report = summarize_realized_pnl(store)
+    assert store.get_position("ABC") is None
+    assert [sale.realized_pnl_local for sale in report.sales] == [6.5, -3.5, 5.5]
+    assert report.stock_pnl_by_currency_and_symbol == {"USD": {"ABC": 8.5}}
+
+
+def test_realized_pnl_date_range_currency_correction_and_legacy_sales(tmp_path):
+    store = PortfolioStore(db_path=tmp_path / "portfolio.db")
+    local_tz = timezone(timedelta(hours=8))
+    start = date(2026, 9, 10)
+    end = date(2026, 9, 11)
+    store.set_position_baseline(symbol="ABC", quantity=10, avg_cost=20.5)
+    store.set_position_baseline(symbol="123456.SZ", quantity=10, avg_cost=20)
+    store.set_position_baseline(symbol="CASH_CNY", quantity=100, avg_cost=1)
+    for ref, symbol, day in (
+        ("before", "ABC", 9), ("new", "ABC", 10), ("cny", "123456.SZ", 11),
+        ("cash", "CASH_CNY", 11), ("after", "ABC", 12),
+    ):
+        store.record_trade(
+            symbol=symbol, side="sell", quantity=2, price=23, fees=1,
+            source="correction", correction_reason="confirmed trade date",
+            execution_ref=ref, adjust_cash_position=False,
+            occurred_at=datetime(2026, 9, day, tzinfo=local_tz),
+        )
+
+    with store.connect() as conn:
+        for ref, avg_cost in (("legacy", 20.5), ("legacy-full-exit", None)):
+            store._append_event(
+                conn, event_id=f"trade:{ref}", event_type="trade", symbol="ABC",
+                occurred_at=datetime(2026, 9, 11, tzinfo=local_tz),
+                payload={
+                    "side": "sell", "quantity": 2, "price": 23, "fees": 1, "currency": "USD",
+                    "execution_ref": ref, "new_avg_cost": avg_cost,
+                },
+                source="execution_evidence", source_ref=ref,
+            )
+        conn.commit()
+
+    original = store.db_path.read_bytes()
+    report = summarize_realized_pnl(store, start=start, end=end)
+    assert store.db_path.read_bytes() == original
+    sales = {sale.execution_ref: sale for sale in report.sales}
+    assert set(sales) == {"new", "cny", "legacy", "legacy-full-exit"}
+    assert sales["new"].trade_date == start
+    assert sales["cny"].trade_date == end
+    assert sales["new"].source == "correction"
+    assert sales["new"].correction_reason == "confirmed trade date"
+    assert sales["new"].realized_pnl_local == sales["legacy"].realized_pnl_local == 4
+    assert sales["legacy-full-exit"].avg_cost_before is None
+    assert sales["legacy-full-exit"].realized_pnl_local is None
+    assert report.stock_pnl_by_currency_and_symbol == {"CNY": {"123456.SZ": 5}, "USD": {"ABC": 8}}
+    assert report.stock_pnl_after_fees_by_currency == {"CNY": 5, "USD": 8}
+    with pytest.raises(ValueError, match="start must be on or before end"):
+        summarize_realized_pnl(store, start=end, end=start)
+
+
+def test_unallocated_trade_fees_require_an_explicit_annotation(tmp_path):
+    store = PortfolioStore(db_path=tmp_path / "portfolio.db")
+    day = date(2026, 9, 11)
+    store.set_position_baseline(symbol="ABC", quantity=10, avg_cost=20)
+    for ref, side in (("sale", "sell"), ("purchase", "buy")):
+        store.record_trade(
+            symbol="ABC", side=side, quantity=2, price=23, decision_ref="decision",
+            execution_ref=ref, adjust_cash_position=False,
+            occurred_at=datetime(2026, 9, 11, tzinfo=timezone.utc),
+        )
+
+    for ref, amount in (("deposit-reversal", -300), ("deposit-rebook", 300), ("fee", -2)):
+        store.record_cashflow(
+            amount_local=amount, description="same adjustment text", flow_type="adjustment",
+            cashflow_ref=ref, event_date=day, adjust_cash_position=False,
+        )
+    before = {event.event_id: event for event in store.list_events()}
+    assert summarize_realized_pnl(store).unallocated_fees == []
+
+    fee_id = store.annotate_trade_fees(cashflow_ref="fee", execution_refs=["sale", "purchase"])
+    assert store.annotate_trade_fees(cashflow_ref="fee", execution_refs=["purchase", "sale"]) == fee_id
+    with pytest.raises(ValueError, match="already annotated"):
+        store.annotate_trade_fees(cashflow_ref="fee", execution_refs=["sale"])
+    after = {event.event_id: event for event in store.list_events()}
+    assert set(after) - set(before) == {fee_id}
+    assert all(after[event_id] == event for event_id, event in before.items())
+
+    report = summarize_realized_pnl(store, start=day, end=day)
+    assert [(fee.cashflow_ref, fee.execution_refs, fee.amount_local) for fee in report.unallocated_fees] == [
+        ("fee", ["purchase", "sale"], -2)
+    ]
+    assert report.unallocated_fees_by_currency == {"USD": -2}
+    assert report.stock_pnl_by_currency_and_symbol == {"USD": {"ABC": 6}}
+    assert report.stock_pnl_after_fees_by_currency == {"USD": 4}
+    assert summarize_realized_pnl(store, start=day + timedelta(days=1)).unallocated_fees == []
+
+
+def test_record_cashflow_and_trade_fee_annotation_are_atomic(tmp_path):
+    store = PortfolioStore(db_path=tmp_path / "portfolio.db")
+    store.set_position_baseline(symbol="CASH_USD", quantity=100, avg_cost=1)
+    store.record_trade(
+        symbol="ABC", side="buy", quantity=1, price=20,
+        decision_ref="decision", execution_ref="purchase",
+    )
+    with pytest.raises(ValueError, match="execution_ref is not a recorded security trade"):
+        store.record_cashflow(
+            amount_local=-2, description="grouped fees", cashflow_ref="fee",
+            trade_fee_execution_refs=["missing"],
+        )
+    assert store.list_cashflows() == []
+    assert store.get_position("CASH_USD").quantity == 80
+    assert all(event.event_id != "cashflow:fee" for event in store.list_events())
+
+    store.record_cashflow(
+        amount_local=-2, description="grouped fees", cashflow_ref="fee",
+        trade_fee_execution_refs=["purchase"],
+    )
+    assert len(store.list_cashflows()) == 1
+    assert store.get_position("CASH_USD").quantity == 78
+    report = summarize_realized_pnl(store)
+    assert report.unallocated_fees[0].execution_refs == ["purchase"]
+    assert report.stock_pnl_after_fees_by_currency == {"USD": -2}

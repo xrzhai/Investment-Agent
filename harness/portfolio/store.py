@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from harness.portfolio.models import (
     TradeResult,
 )
 from harness.portfolio.options import derive_open_put_metrics
+from harness.portfolio.realized_pnl import stock_sale_pnl
 from harness.settings import HarnessPaths
 
 
@@ -30,9 +32,12 @@ class PortfolioStore:
         self.db_path = Path(db_path).resolve() if db_path else resolved_paths.portfolio_db
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+    def connect(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        if read_only:
+            conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 5000")
@@ -521,6 +526,13 @@ class PortfolioStore:
                 "previous_cash": previous_cash,
                 "new_cash": new_cash,
             }
+            realized_pnl_local = None
+            if side == "sell" and not symbol.startswith("CASH_"):
+                realized_pnl_local = stock_sale_pnl(price, previous_avg, quantity, fees)
+                payload.update(
+                    avg_cost_before=previous_avg,
+                    realized_pnl_local=realized_pnl_local,
+                )
             self._append_event(
                 conn,
                 event_id=event_id,
@@ -544,6 +556,7 @@ class PortfolioStore:
             new_quantity=new_qty,
             new_avg_cost=new_avg,
             closed=closed,
+            realized_pnl_local=realized_pnl_local,
         )
 
     def amend_correction_event_occurred_at(
@@ -620,6 +633,7 @@ class PortfolioStore:
         fx_status: str | None = None,
         flow_scope: str = "external",
         flow_type: str | None = None,
+        trade_fee_execution_refs: Sequence[str] | None = None,
     ) -> str:
         if not cashflow_ref.strip():
             raise ValueError("cashflow recording requires a cashflow_ref")
@@ -730,7 +744,65 @@ class PortfolioStore:
                 source=source,
                 source_ref=cashflow_ref,
             )
+            if trade_fee_execution_refs is not None:
+                self._append_trade_fee_annotation(conn, cashflow_ref, trade_fee_execution_refs)
             conn.commit()
+        return event_id
+
+    def annotate_trade_fees(self, *, cashflow_ref: str, execution_refs: Sequence[str]) -> str:
+        """Append an audit event linking an existing fee debit to its executions."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            event_id = self._append_trade_fee_annotation(conn, cashflow_ref, execution_refs)
+            conn.commit()
+        return event_id
+
+    def _append_trade_fee_annotation(
+        self, conn: sqlite3.Connection, cashflow_ref: str, execution_refs: Sequence[str]
+    ) -> str:
+        cashflow_ref = cashflow_ref.strip()
+        if isinstance(execution_refs, str):
+            raise ValueError("execution_refs must be a sequence of trade references")
+        refs = sorted({ref.strip() for ref in execution_refs})
+        if not refs or not refs[0]:
+            raise ValueError("trade fee annotation requires non-empty execution_refs")
+        cashflow = conn.execute(
+            "SELECT * FROM portfolio_events WHERE event_id=? AND event_type='cashflow'",
+            (f"cashflow:{cashflow_ref}",),
+        ).fetchone()
+        if cashflow is None:
+            raise ValueError(f"cashflow_ref is not recorded: {cashflow_ref}")
+        cashflow_payload = json.loads(cashflow["payload_json"])
+        if cashflow_payload["amount_local"] >= 0:
+            raise ValueError("trade fee annotation requires a cashflow debit")
+        event_id = f"trade_fee_annotation:{cashflow_ref}"
+        payload = {"cashflow_ref": cashflow_ref, "execution_refs": refs}
+        existing = conn.execute(
+            "SELECT payload_json FROM portfolio_events WHERE event_id=?", (event_id,)
+        ).fetchone()
+        if existing:
+            if json.loads(existing["payload_json"]) != payload:
+                raise ValueError(f"trade fees already annotated for cashflow_ref: {cashflow_ref}")
+            return event_id
+        for ref in refs:
+            trade = conn.execute(
+                "SELECT symbol, payload_json FROM portfolio_events WHERE event_id=? AND event_type='trade'",
+                (f"trade:{ref}",),
+            ).fetchone()
+            if trade is None or trade["symbol"].startswith("CASH_"):
+                raise ValueError(f"execution_ref is not a recorded security trade: {ref}")
+            if json.loads(trade["payload_json"])["currency"] != cashflow_payload["currency"]:
+                raise ValueError(f"execution_ref currency differs from the cashflow: {ref}")
+        self._append_event(
+            conn,
+            event_id=event_id,
+            event_type="trade_fee_annotation",
+            occurred_at=datetime.fromisoformat(cashflow["occurred_at"]),
+            symbol=cashflow["symbol"],
+            payload=payload,
+            source=cashflow["source"],
+            source_ref=cashflow_ref,
+        )
         return event_id
 
     def record_quote(
