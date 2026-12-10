@@ -10,6 +10,7 @@
 - [`portfolio-review.md`](workflows/portfolio-review.md)：查看整体组合时可参考的维度（含报价刷新入口）；
 - [`decision.md`](workflows/decision.md)：需要形成明确仓位动作时的记录提示；
 - [`trade-record.md`](workflows/trade-record.md)：记录外部已执行交易时的事务要求；
+- [`ledger-regression.md`](workflows/ledger-regression.md)：改成交记账、费用归属或已实现盈亏报表后，用真实账本做回归；
 - [`postmortem.md`](workflows/postmortem.md)：值得留下流程经验时的复盘提示。
 
 ## templates/ — 可选写作起点
