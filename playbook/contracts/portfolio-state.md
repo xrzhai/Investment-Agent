@@ -38,7 +38,8 @@ SQLite 保存：
 
 `flow_scope` 区分 `external` 和 `internal`：只有外部入金/出金参与 TWR 的现金流中性化，组合内部换汇、资产间转移或其他内部调拨不参与；内部操作仍保留事件审计轨迹。外部现金流缺少事件时点基准币金额时，应停止或标记 TWR 计算，不能用当前 FX 静默回填。
 
-持仓行是当前读取模型，events 提供审计轨迹。
+合并收取的交易费用在记录现金流时传入 `trade_fee_execution_refs`，已有现金流用
+`store.annotate_trade_fees(cashflow_ref=..., execution_refs=[...])` 标注。汇总按现金流日期单列该笔费用并计入对应币种的股票合计。
 
 普通股票成交应在一个事务内同时更新相关持仓、结算币种现金和 event log。卖出 put 的开仓、平仓和行权也应原子更新合约状态以及相关现金/持仓读取模型。外部入金和出金使用 cashflow records，不能重复记录交易结算现金。
 
@@ -48,10 +49,10 @@ SQLite 保存：
 
 - `symbol`；
 - price 和 currency；
-- 市场 `as_of` 时间；
+- 观察时间 `as_of`（当前 HTTP 客户端使用本轮拉取时间，不能据此证明供应商数据新鲜）；
 - `provider` / `source`；
 - 可选的 source reference；
-- 获取时间 `retrieved_at`。
+- 入库时间 `recorded_at`。
 
 FX 使用 canonical quote symbol `FX:{LOCAL}/{BASE}`，含义是一单位 local currency 对应多少 base currency，并沿用同样的 `as_of` 与来源规则。Quote time 必须带时区。查询历史状态时，只选择不晚于 cutoff 的观察值；超过 freshness window 的价格或 FX 要标为 stale，不能静默伪装成当前值。
 
