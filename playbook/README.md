@@ -20,7 +20,7 @@
 
 ## contracts/ — 约定
 
-- [`architecture.md`](contracts/architecture.md)：仓库架构、两种数据形态、上下文使用与明确不做的事；
+- [仓库架构与命令](../README.md)、[Agent 工作边界](../AGENTS.md)（原 `architecture.md`）；
 - [`portfolio-state.md`](contracts/portfolio-state.md)：组合事件、报价、现金流规则，以及数据保留与维护；
 - [`research-facts.md`](contracts/research-facts.md)：冻结的 `facts.jsonl` / `sources.json` 格式说明。
 
@@ -28,6 +28,3 @@
 
 - [`migration-2026-08.md`](history/migration-2026-08.md)：从内置 LLM 的 CLI 应用转为外部 Agent 知识库；
 - [`2026-10-reorganization.md`](history/2026-10-reorganization.md)：2026-10-09 目录整理与旧路径对照。
-
-Research 的范围、阅读路径和写作结构由问题本身决定。唯一不能自由推断的是交易执行：
-没有用户确认和外部 evidence，不能记录为已成交。

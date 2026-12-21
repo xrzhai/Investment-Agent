@@ -1,18 +1,4 @@
-"""Refresh portfolio quotes + FX, print portfolio state, and record today's snapshot.
-
-Thin CLI wrapper over the harness's built-in market-data bridge. All logic
-lives in ``harness.portfolio.MarketDataClient`` / ``PortfolioService``;
-this script only wires it to a terminal-friendly output.
-
-This is the single supported entry point for refreshing portfolio quotes.
-A snapshot is recorded by default when every quote pulled cleanly and the
-valuation is complete; same-day reruns overwrite that day's snapshot.
-
-Usage:
-    python scripts/refresh_quotes.py              # pull + persist + record snapshot
-    python scripts/refresh_quotes.py --no-record  # pull + persist, no snapshot
-    python scripts/refresh_quotes.py --dry-run    # pull only, do not persist
-"""
+"""Refresh quotes and FX, then save a Beijing-day snapshot on complete success."""
 from __future__ import annotations
 
 import argparse

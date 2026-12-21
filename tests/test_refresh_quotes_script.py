@@ -1,22 +1,12 @@
 from __future__ import annotations
 
-import importlib.util
 from datetime import date, datetime, timezone
-from pathlib import Path
 
 import pytest
 
 from harness.portfolio.market_data import QuoteObservation, RefreshReport
 from harness.portfolio.store import PortfolioStore
-
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "refresh_quotes.py"
-
-
-def load_script():
-    spec = importlib.util.spec_from_file_location("refresh_quotes_script", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from scripts import refresh_quotes
 
 
 class FakeClient:
@@ -52,7 +42,7 @@ def store(harness_paths):
 
 
 def test_refresh_records_snapshot_by_default(harness_paths, store):
-    assert load_script().main([], paths=harness_paths, client=FakeClient()) == 0
+    assert refresh_quotes.main([], paths=harness_paths, client=FakeClient()) == 0
 
     snapshots = store.list_snapshots()
     assert len(snapshots) == 1
@@ -60,22 +50,21 @@ def test_refresh_records_snapshot_by_default(harness_paths, store):
 
 
 def test_refresh_rerun_same_day_overwrites_snapshot(harness_paths, store):
-    script = load_script()
-    script.main([], paths=harness_paths, client=FakeClient())
-    script.main([], paths=harness_paths, client=FakeClient())
+    refresh_quotes.main([], paths=harness_paths, client=FakeClient())
+    refresh_quotes.main([], paths=harness_paths, client=FakeClient())
 
     assert len(store.list_snapshots()) == 1
 
 
 def test_refresh_no_record_skips_snapshot(harness_paths, store):
-    assert load_script().main(["--no-record"], paths=harness_paths, client=FakeClient()) == 0
+    assert refresh_quotes.main(["--no-record"], paths=harness_paths, client=FakeClient()) == 0
 
     assert store.list_snapshots() == []
     assert "ABC" in store.latest_quotes()
 
 
 def test_refresh_with_pull_errors_does_not_record_snapshot(harness_paths, store):
-    result = load_script().main([], paths=harness_paths, client=FakeClient(errors=["XYZ: timeout"]))
+    result = refresh_quotes.main([], paths=harness_paths, client=FakeClient(errors=["XYZ: timeout"]))
 
     assert result == 1
     assert store.list_snapshots() == []
@@ -94,7 +83,7 @@ def test_refresh_incomplete_valuation_without_cash_pct_skips_snapshot(
     store = PortfolioStore(paths=harness_paths)
     store.set_position_baseline(symbol="ABC", quantity=10, avg_cost=90, currency=currency)
 
-    result = load_script().main(
+    result = refresh_quotes.main(
         [],
         paths=harness_paths,
         client=FakeClient(missing_symbols=missing_symbols, currency=currency),
@@ -126,7 +115,7 @@ def test_refresh_snapshot_uses_beijing_date_for_record_and_notes(
 
     monkeypatch.setattr("harness.portfolio.service.datetime", FixedDateTime)
 
-    result = load_script().main([], paths=harness_paths, client=FakeClient(as_of=observed_at))
+    result = refresh_quotes.main([], paths=harness_paths, client=FakeClient(as_of=observed_at))
 
     assert result == 0
     snapshot = store.list_snapshots()[0]
@@ -135,7 +124,7 @@ def test_refresh_snapshot_uses_beijing_date_for_record_and_notes(
 
 
 def test_refresh_accepts_legacy_record_argument(harness_paths, store):
-    assert load_script().main(["--record"], paths=harness_paths, client=FakeClient()) == 0
+    assert refresh_quotes.main(["--record"], paths=harness_paths, client=FakeClient()) == 0
 
     assert len(store.list_snapshots()) == 1
     snapshot_events = [event for event in store.list_events() if event.event_type == "snapshot_recorded"]

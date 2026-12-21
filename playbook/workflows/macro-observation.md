@@ -4,7 +4,7 @@
 
 ## 入口
 
-先读仓库`AGENTS.md`，再读[中美宏观观察](../../research/macro/README.md)、`research/macro/current.md`及其指向的上一期。实际数据和历史判断保存在私有研究笔记中。
+先读 [AGENTS.md](../../AGENTS.md)，再读本地 `research/macro/README.md`、`research/macro/current.md`及其指向的上一期。实际数据和历史判断保存在私有研究笔记中。
 
 ## 更新
 

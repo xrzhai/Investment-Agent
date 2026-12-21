@@ -1,14 +1,4 @@
-"""Read-only TWR report CLI (no DB writes).
-
-Prints a compact time-weighted return summary from snapshots + cashflows:
-since-inception TWR, trailing periods (MTD / 7D / 30D / 90D / YTD), and the
-worst single-period return in the measured window.
-
-Usage:
-    env -u PYTHONPATH 'C:/Users/zhaix/miniconda3/envs/work/python.exe' scripts/twr_report.py
-    python scripts/twr_report.py --json          # machine-readable output
-    python scripts/twr_report.py --csv out.csv   # dump the full point series
-"""
+"""Print TWR from portfolio snapshots and cashflows."""
 from __future__ import annotations
 
 import argparse

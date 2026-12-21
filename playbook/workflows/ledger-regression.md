@@ -6,7 +6,7 @@
 
 ## 前提
 
-- 先读本仓库约定与记账口径：`AGENTS.md`、`contracts/portfolio-state.md`，以及被改函数所在模块；
+- 先读本仓库约定与记账口径：[AGENTS.md](../../AGENTS.md)、[组合状态契约](../contracts/portfolio-state.md)，以及被改函数所在模块；
 - 记下正本数据库路径与开工前 SHA256；
 - 在独立 worktree 里改代码，不在正本 checkout 上跑回归；
 - 把正本数据库复制到 worktree 之外的临时目录，回归只对副本操作，正本全程只读。
