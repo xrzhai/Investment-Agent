@@ -24,4 +24,5 @@ include = ["harness*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-p no:langsmith_plugin"
