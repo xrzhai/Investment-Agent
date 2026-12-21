@@ -1,33 +1,22 @@
-"""Market data fetching for the Investment Research Harness.
+"""HTTP quote and FX observations. No direct database access.
 
-This module is the deterministic, external-data bridge that the harness itself
-deliberately did not ship with: pulling quotes and FX observations over HTTP and
-turning them into sourced ``QuoteObservation`` records that ``PortfolioStore``
-can persist.
-
-Design notes (pains learned from the first Agent-side implementation):
-
-- Yahoo's chart API is used directly over HTTP instead of the ``yfinance``
-  package, because ``yfinance`` pulls in numpy and breaks on common local
-  Python environments (numpy binary mismatch with Python 3.12 on Windows).
-- A-share symbols route to Tencent's quote endpoint; EastMoney is excluded
-  because it is commonly blocked by local proxies (Clash etc.) while Tencent
-  works on direct connection.
-- FX direction trap: Yahoo's ``CNY=X`` quotes USDCNY (1 USD = X CNY). For a
-  USD-base portfolio we must invert before persisting ``FX:CNY/USD``.
-
-This module never touches the database. Persisting is done by callers
-(``PortfolioService.refresh_quotes``) via ``PortfolioStore.record_quote``.
+Yahoo chart avoids a local numerical stack. Configured A-shares use Tencent.
+Yahoo CNY=X quotes USD/CNY and must be inverted for FX:CNY/USD.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
+import math
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from functools import partial
 
 import requests
 from pydantic import BaseModel
 
 DEFAULT_TIMEOUT_SECONDS = 15
+DEFAULT_STALE_DAYS = 7
 USER_AGENT = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1d&interval=1d"
@@ -42,6 +31,10 @@ TENCENT_A_SHARE_CODES = {
 
 class MarketDataError(RuntimeError):
     """Raised when a quote or FX observation cannot be fetched or parsed."""
+
+
+class _RateLimited(MarketDataError):
+    """Stop sending to this provider for the rest of this refresh."""
 
 
 class QuoteObservation(BaseModel):
@@ -77,15 +70,20 @@ class MarketDataClient:
 
     timeout: int = DEFAULT_TIMEOUT_SECONDS
     session: requests.Session | None = None
+    stale_after_days: int = DEFAULT_STALE_DAYS
 
     def _get(self, url: str) -> requests.Response:
         session = self.session or requests
         try:
             response = session.get(url, timeout=self.timeout, headers=USER_AGENT)
+            if response.status_code == 429:
+                raise _RateLimited("HTTP 429; retry later")
             response.raise_for_status()
             return response
         except requests.RequestException as exc:
-            raise MarketDataError(f"HTTP request failed for {url}: {exc}") from exc
+            # Proxy exceptions can contain credentials and request URLs.
+            status = f" HTTP {exc.response.status_code}" if exc.response is not None else ""
+            raise MarketDataError(f"{type(exc).__name__}{status}") from exc
 
     # ------------------------------------------------------------------
     # Public fetchers
@@ -127,10 +125,12 @@ class MarketDataClient:
             raise ValueError("FX observation requires two different currencies")
         as_of = as_of or datetime.now(timezone.utc)
         # Yahoo symbol: "CNY=X" == USDCNY. Price returned is 1 USD in <currency>.
-        usd_per_unit = self._fetch_yahoo_price(f"{currency}=X", as_of)
+        units_per_usd = self._fetch_yahoo_price(f"{currency}=X", as_of)
+        if not math.isfinite(1.0 / units_per_usd):
+            raise MarketDataError(f"invalid inverse FX price for {currency}")
         return QuoteObservation(
             symbol=f"FX:{currency}/{base}",
-            price=1.0 / usd_per_unit,
+            price=1.0 / units_per_usd,
             currency=base,
             as_of=as_of,
             source="yahoo_chart",
@@ -148,18 +148,30 @@ class MarketDataClient:
         as_of = as_of or datetime.now(timezone.utc)
         observed: list[QuoteObservation] = []
         errors: list[str] = []
-        for symbol in symbols:
-            if symbol.startswith("CASH_"):
-                continue
+        limited: set[str] = set()
+
+        def pull(provider: str, label: str, fetch: Callable[[], QuoteObservation]) -> None:
+            if provider in limited:
+                errors.append(f"{label}: skipped after {provider} HTTP 429")
+                return
             try:
-                observed.append(self.fetch_quote(symbol, as_of=as_of))
-            except Exception as exc:  # keep going on partial failures
-                errors.append(f"{symbol}: {type(exc).__name__}: {exc}")
-        for currency, base in fx_pairs or []:
-            try:
-                observed.append(self.fetch_fx(currency, base_currency=base, as_of=as_of))
+                observed.append(fetch())
+            except _RateLimited as exc:
+                limited.add(provider)
+                errors.append(f"{label}: {exc}")
             except Exception as exc:
-                errors.append(f"FX:{currency}/{base}: {type(exc).__name__}: {exc}")
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
+        # Pool only within a refresh. An injected session belongs to its caller.
+        with (nullcontext(self.session) if self.session is not None else requests.Session()) as session:
+            client = replace(self, session=session)
+            for symbol in dict.fromkeys(s.upper() for s in symbols):
+                if not symbol.startswith("CASH_"):
+                    provider = "Tencent" if symbol in TENCENT_A_SHARE_CODES else "Yahoo"
+                    pull(provider, symbol, partial(client.fetch_quote, symbol, as_of=as_of))
+            for currency, base in dict.fromkeys((c.upper(), b.upper()) for c, b in fx_pairs or []):
+                fetch = partial(client.fetch_fx, currency, base_currency=base, as_of=as_of)
+                pull("Yahoo", f"FX:{currency}/{base}", fetch)
         return RefreshReport(observed=observed, errors=errors, as_of=as_of)
 
     # ------------------------------------------------------------------
@@ -180,27 +192,47 @@ class MarketDataClient:
     def _fetch_yahoo_price(self, symbol: str, as_of: datetime) -> float:
         response = self._get(YAHOO_CHART_URL.format(symbol=symbol))
         try:
-            meta = response.json()["chart"]["result"][0]["meta"]
-            price = float(meta["regularMarketPrice"])
-        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            chart = response.json()["chart"]
+            if chart.get("error"):
+                raise MarketDataError(f"Yahoo returned an error for {symbol}")
+            meta = chart["result"][0]["meta"]
+            value = meta["regularMarketPrice"]
+            if isinstance(value, bool) or isinstance(meta["regularMarketTime"], bool):
+                raise ValueError
+            price = float(value)
+            timestamp = datetime.fromtimestamp(meta["regularMarketTime"], timezone.utc)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError) as exc:
             raise MarketDataError(f"cannot parse Yahoo response for {symbol}") from exc
-        if price <= 0:
-            raise MarketDataError(f"non-positive price for {symbol}: {price}")
+        # Yahoo may expand CNY=X to USDCNY=X. Never label another market as USD.
+        fx = symbol.endswith("=X")
+        aliases = {symbol, f"USD{symbol}"} if fx else {symbol}
+        expected_currency = symbol[:-2] if fx else "USD"
+        if meta.get("symbol", symbol) not in aliases or meta.get("currency", expected_currency) != expected_currency:
+            raise MarketDataError(f"unexpected Yahoo symbol or currency for {symbol}")
+        self._validate_price(symbol, price, timestamp, as_of)
         return price
+
+    def _validate_price(self, symbol: str, price: float, timestamp: datetime, as_of: datetime) -> None:
+        if not math.isfinite(price) or price <= 0:
+            raise MarketDataError(f"invalid price for {symbol}")
+        if as_of - timestamp > timedelta(days=self.stale_after_days):
+            raise MarketDataError(f"stale market data for {symbol}: {timestamp.isoformat()}")
 
     def _fetch_tencent(self, symbol: str, as_of: datetime) -> QuoteObservation:
         code = TENCENT_A_SHARE_CODES[symbol]
         response = self._get(TENCENT_QUOTE_URL.format(code=code))
         try:
-            body = response.text
-            start = body.find('="') + 2
-            end = body.find('"', start)
-            fields = body[start:end].split("~")
-            price = float(fields[3])  # current price field
+            prefix, _, payload = response.text.strip().removesuffix(";").partition('="')
+            if prefix != f"v_{code}" or not payload.endswith('"'):
+                raise ValueError
+            fields = payload[:-1].split("~")
+            if fields[2] != code[2:]:
+                raise ValueError
+            price = float(fields[3])
+            timestamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(tzinfo=timezone(timedelta(hours=8)))
         except (ValueError, IndexError) as exc:
             raise MarketDataError(f"cannot parse Tencent response for {symbol}") from exc
-        if price <= 0:
-            raise MarketDataError(f"non-positive price for {symbol}: {price}")
+        self._validate_price(symbol, price, timestamp, as_of)
         return QuoteObservation(
             symbol=symbol,
             price=price,

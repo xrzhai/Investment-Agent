@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from datetime import timedelta, timezone
 from pathlib import Path
@@ -30,21 +31,24 @@ def main(
     store = PortfolioStore(paths=paths)
     service = PortfolioService(store, paths=paths)
 
-    if args.dry_run:
-        client = client or MarketDataClient()
-        positions = store.list_positions()
-        symbols = [p.symbol for p in positions if not p.symbol.startswith("CASH_")]
-        currencies = sorted({p.currency for p in positions if p.currency and not p.currency.startswith("CASH_")})
-        report = client.refresh_portfolio(symbols, fx_pairs=[(c, "USD") for c in currencies if c.upper() != "USD"])
-    else:
-        report = service.refresh_quotes(client=client)
+    if not store.db_path.is_file():
+        ap.error("portfolio database not found; check the workspace")
+    try:
+        report = service.refresh_quotes(client=client, dry_run=args.dry_run)
+    except sqlite3.Error as exc:
+        ap.error(f"cannot refresh quotes; check the database and schema: {exc}")
 
     for obs in report.observed:
         print(f"  {obs.symbol:14s} {obs.price:>12.4f} {obs.currency:5s} <- {obs.source}")
 
+    if report.errors:
+        print("\npull errors:", file=sys.stderr)
+        for error in report.errors:
+            print(f"  {error}", file=sys.stderr)
+
     if args.dry_run:
         print("\n[dry-run] not persisting")
-        return 0
+        return int(not report.ok)
 
     print("\n--- portfolio state ---")
     state = service.get_state()
@@ -65,11 +69,11 @@ def main(
 
     if args.no_record:
         print("\n[record] skipped (--no-record)")
-    elif report.errors:
-        # A failed pull can leave an older quote in place; do not freeze it into today's snapshot.
-        print("\n[record] SKIPPED: some quotes failed to refresh; fix the errors below, then rerun")
     elif not state.valuation_complete:
         print("\n[record] SKIPPED: portfolio valuation incomplete; fix missing prices/FX, then rerun")
+    elif report.errors:
+        # A cached price may still make the valuation appear complete.
+        print("\n[record] SKIPPED: some quotes failed to refresh; fix the errors, then rerun")
     else:
         snapshot_day = state.as_of.astimezone(timezone(timedelta(hours=8))).date()
         snapshot, _ = service.record_snapshot(
@@ -82,9 +86,6 @@ def main(
               f"daily_return={snapshot.daily_return_pct}% max_dd={snapshot.max_drawdown_pct}%")
 
     if report.errors:
-        print("\npull errors:")
-        for e in report.errors:
-            print(f"  {e}")
         return 1
     if not args.no_record and not state.valuation_complete:
         return 1

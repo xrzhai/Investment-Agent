@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -26,9 +27,15 @@ def main() -> int:
 
     paths = HarnessPaths.discover()
     store = PortfolioStore(paths=paths)
-    series = compute_twr_series(store.list_snapshots(), store.list_cashflows())
+    try:
+        series = compute_twr_series(*store.read_twr_inputs())
+    except (sqlite3.Error, ValueError) as exc:
+        parser.error(f"cannot read TWR inputs; check the database and schema: {exc}")
 
     if args.csv and series.points:
+        output = Path(args.csv)
+        if output.exists() and output.samefile(store.db_path):
+            parser.error("CSV output cannot overwrite the ledger")
         with open(args.csv, "w", newline="", encoding="utf-8-sig") as handle:
             writer = csv.writer(handle)
             writer.writerow(["snapshot_date", "period_return_pct", "cumulative_twr_pct"])
@@ -41,9 +48,12 @@ def main() -> int:
         print("no snapshots with positive total_value found")
         return 1
 
-    latest = series.points[-1]
-    worst = min((p for p in series.points[1:] if p.period_return_pct is not None), key=lambda p: p.period_return_pct)
-    best = max((p for p in series.points[1:] if p.period_return_pct is not None), key=lambda p: p.period_return_pct)
+    periods_with_returns = [p for p in series.points[1:] if p.period_return_pct is not None]
+    if not periods_with_returns:
+        print("no measurable return period found", file=sys.stderr)
+        return 1
+    worst = min(periods_with_returns, key=lambda p: p.period_return_pct)
+    best = max(periods_with_returns, key=lambda p: p.period_return_pct)
 
     periods = {}
     for label, kwargs in (
