@@ -85,3 +85,40 @@ def test_period_return_month_start():
     series = compute_twr_series(snaps, [])
     mtd = series.period_return(month_start=True)
     assert mtd is not None and mtd["twr_pct"] == series.points[-1].cumulative_twr_pct - series.points[1].cumulative_twr_pct
+
+
+def test_twr_cli_reads_consistent_inputs_without_migrations(harness_paths, monkeypatch, capsys):
+    import json
+    import sys
+
+    import pytest
+
+    from harness.portfolio import PortfolioStore
+    from harness.settings import HarnessPaths
+    from scripts import twr_report
+
+    store = PortfolioStore(paths=harness_paths)
+    monkeypatch.setattr(HarnessPaths, "discover", lambda: harness_paths)
+    monkeypatch.setattr(sys, "argv", ["twr_report.py", "--json"])
+    with pytest.raises(SystemExit) as failure:
+        twr_report.main()
+    assert failure.value.code == 2
+    assert not store.db_path.exists()
+    store.record_snapshot(_snap(date(2026, 1, 1), 1000))
+    assert twr_report.main() == 1
+    assert "no measurable return" in capsys.readouterr().err
+    store.record_cashflow(amount_usd=100, description="test", event_date=date(2026, 1, 2), cashflow_ref="test")
+    store.record_snapshot(_snap(date(2026, 1, 2), 1100))
+    before = store.db_path.read_bytes()
+    monkeypatch.setattr(PortfolioStore, "ensure_schema", lambda self: pytest.fail("unexpected migration"))
+    assert twr_report.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["snapshot_count"] == 2
+    assert report["since_inception"]["twr_pct"] == 0.0
+    alias = harness_paths.root / "alias.csv"
+    alias.hardlink_to(store.db_path)
+    monkeypatch.setattr(sys, "argv", ["twr_report.py", "--csv", str(alias)])
+    with pytest.raises(SystemExit) as failure:
+        twr_report.main()
+    assert failure.value.code == 2
+    assert store.db_path.read_bytes() == before

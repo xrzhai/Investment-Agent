@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Mapping
 
-from harness.portfolio.market_data import MarketDataClient, RefreshReport
+from harness.portfolio.market_data import DEFAULT_STALE_DAYS, MarketDataClient, RefreshReport
 from harness.portfolio.models import InvestorProfile, PortfolioState, PositionView, SnapshotRecord
 from harness.portfolio.store import PortfolioStore
 from harness.settings import HarnessPaths
@@ -21,7 +21,7 @@ class PortfolioService:
         *,
         paths: HarnessPaths | None = None,
         base_currency: str = "USD",
-        stale_after_days: int = 7,
+        stale_after_days: int = DEFAULT_STALE_DAYS,
     ):
         self.paths = paths or HarnessPaths.discover()
         self.store = store or PortfolioStore(paths=self.paths)
@@ -195,29 +195,22 @@ class PortfolioService:
         *,
         client: MarketDataClient | None = None,
         fx_currencies: list[str] | None = None,
+        dry_run: bool = False,
     ) -> RefreshReport:
-        """Pull fresh quotes + FX for all positions and persist them as sourced rows.
-
-        This is the bridge the harness was missing: it fetches prices over
-        HTTP (Yahoo for US/crypto, Tencent for A-shares), persists each as a
-        sourced quote via ``PortfolioStore.record_quote``, and returns a
-        ``RefreshReport`` summarizing what was observed and what failed.
-        Partial failures are isolated per symbol and reported, never fatal.
-        """
-        client = client or MarketDataClient()
-        positions = self.store.list_positions()
-        symbols = [p.symbol for p in positions if not p.symbol.startswith("CASH_")]
-        currencies = sorted({p.currency for p in positions if p.currency and not p.currency.startswith("CASH_")} | set(fx_currencies or []))
-        report = client.refresh_portfolio(symbols, fx_pairs=[(c, self.base_currency) for c in currencies if c.upper() != self.base_currency])
-        for obs in report.observed:
-            self.store.record_quote(
-                symbol=obs.symbol,
-                price=obs.price,
-                currency=obs.currency,
-                as_of=obs.as_of,
-                source=obs.source,
-                source_ref=obs.source_ref,
-            )
+        """Persist successful observations together unless this is a read-only preview."""
+        client = client or MarketDataClient(stale_after_days=self.stale_after_days)
+        positions = self.store.list_positions(read_only=dry_run)
+        symbols = [p.symbol.upper() for p in positions if not p.symbol.upper().startswith("CASH_")]
+        currencies = {p.currency.upper() for p in positions if p.currency and not p.currency.startswith("CASH_")}
+        currencies.update(c.upper() for c in fx_currencies or [])
+        fx_pairs = [(c, self.base_currency) for c in sorted(currencies) if c != self.base_currency]
+        report = client.refresh_portfolio(symbols, fx_pairs=fx_pairs)
+        if not report.errors:
+            expected = set(symbols) | {f"FX:{c}/{base}" for c, base in fx_pairs}
+            for symbol in sorted(expected - {obs.symbol for obs in report.observed}):
+                report.errors.append(f"{symbol}: missing from refresh response")
+        if not dry_run:
+            self.store.record_quotes(report.observed)
         return report
 
     def record_snapshot(

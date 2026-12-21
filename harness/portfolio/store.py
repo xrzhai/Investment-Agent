@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Iterator
 from uuid import uuid4
 
+from harness.portfolio.market_data import QuoteObservation
 from harness.portfolio.models import (
     CashflowRecord,
     InstrumentMetadata,
@@ -257,9 +259,10 @@ class PortfolioStore:
         default_currency = "CNY" if resolved_market == "CN_A" else "HKD" if resolved_market == "HK" else inferred_currency
         return resolved_market, (currency or default_currency).upper()
 
-    def list_positions(self) -> list[PositionRecord]:
-        self.ensure_schema()
-        with self.connect() as conn:
+    def list_positions(self, *, read_only: bool = False) -> list[PositionRecord]:
+        if not read_only:
+            self.ensure_schema()
+        with self.connect(read_only=read_only) as conn:
             rows = conn.execute(
                 "SELECT p.id, p.symbol, p.quantity, p.avg_cost, p.current_price, "
                 "COALESCE(NULLIF(p.market,''), CASE WHEN p.symbol LIKE '%.SH' OR p.symbol LIKE '%.SZ' THEN 'CN_A' WHEN p.symbol LIKE '%.HK' THEN 'HK' ELSE 'US' END) AS market, "
@@ -815,64 +818,78 @@ class PortfolioStore:
         source: str,
         source_ref: str | None = None,
     ) -> QuoteRecord:
-        if price <= 0:
-            raise ValueError("price must be positive")
-        if not source.strip():
-            raise ValueError("quote source cannot be empty")
-        if as_of.tzinfo is None:
-            raise ValueError("quote as_of must be timezone-aware")
-        as_of = as_of.astimezone(timezone.utc)
-        symbol = symbol.upper()
-        currency = currency.upper()
-        recorded_at = self._utc_now()
-        event_id = str(uuid4())
+        observation = QuoteObservation(
+            symbol=symbol, price=price, currency=currency, as_of=as_of,
+            source=source, source_ref=source_ref,
+        )
+        return self.record_quotes([observation])[0]
+
+    def record_quotes(self, observations: Sequence[QuoteObservation]) -> list[QuoteRecord]:
+        """Commit the successful observations of one refresh together, after HTTP completes."""
+        if not observations:
+            return []
+        for obs in observations:
+            if not math.isfinite(obs.price) or obs.price <= 0:
+                raise ValueError("price must be positive and finite")
+            if not obs.source.strip():
+                raise ValueError("quote source cannot be empty")
+            if obs.as_of.tzinfo is None:
+                raise ValueError("quote as_of must be timezone-aware")
         self.ensure_schema()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(
-                "SELECT * FROM quotes WHERE symbol=? AND as_of=? AND source=?",
-                (symbol, as_of.isoformat(), source),
-            ).fetchone()
-            if existing and (
-                float(existing["price"]) == float(price)
-                and str(existing["currency"]).upper() == currency
-                and existing["source_ref"] == source_ref
-            ):
-                conn.execute(
-                    "UPDATE positions SET current_price=?, updated_at=? WHERE symbol=?",
-                    (price, as_of.isoformat(), symbol),
-                )
-                conn.commit()
-                return QuoteRecord.model_validate(dict(existing))
-            conn.execute(
-                "INSERT INTO quotes(symbol, price, currency, as_of, source, source_ref, recorded_at) VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(symbol, as_of, source) DO UPDATE SET price=excluded.price, currency=excluded.currency, source_ref=excluded.source_ref, recorded_at=excluded.recorded_at",
-                (symbol, price, currency, as_of.isoformat(), source, source_ref, recorded_at.isoformat()),
-            )
-            row = conn.execute(
-                "SELECT id FROM quotes WHERE symbol=? AND as_of=? AND source=?",
-                (symbol, as_of.isoformat(), source),
-            ).fetchone()
+            records = [self._record_quote(conn, obs) for obs in observations]
+            conn.commit()
+            return records
+
+    def _record_quote(self, conn: sqlite3.Connection, obs: QuoteObservation) -> QuoteRecord:
+        symbol, currency = obs.symbol.upper(), obs.currency.upper()
+        price, source, source_ref = obs.price, obs.source, obs.source_ref
+        as_of = obs.as_of.astimezone(timezone.utc)
+        recorded_at = self._utc_now()
+        event_id = str(uuid4())
+        existing = conn.execute(
+            "SELECT * FROM quotes WHERE symbol=? AND as_of=? AND source=?",
+            (symbol, as_of.isoformat(), source),
+        ).fetchone()
+        if existing and (
+            float(existing["price"]) == float(price)
+            and str(existing["currency"]).upper() == currency
+            and existing["source_ref"] == source_ref
+        ):
             conn.execute(
                 "UPDATE positions SET current_price=?, updated_at=? WHERE symbol=?",
                 (price, as_of.isoformat(), symbol),
             )
-            self._append_event(
-                conn,
-                event_id=event_id,
-                event_type="quote_corrected" if existing else "quote_observed",
-                occurred_at=as_of,
-                symbol=symbol,
-                payload={
-                    "price": price,
-                    "currency": currency,
-                    "previous_price": float(existing["price"]) if existing else None,
-                    "previous_source_ref": existing["source_ref"] if existing else None,
-                },
-                source=source,
-                source_ref=source_ref,
-            )
-            conn.commit()
+            return QuoteRecord.model_validate(dict(existing))
+        conn.execute(
+            "INSERT INTO quotes(symbol, price, currency, as_of, source, source_ref, recorded_at) VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(symbol, as_of, source) DO UPDATE SET price=excluded.price, currency=excluded.currency, source_ref=excluded.source_ref, recorded_at=excluded.recorded_at",
+            (symbol, price, currency, as_of.isoformat(), source, source_ref, recorded_at.isoformat()),
+        )
+        row = conn.execute(
+            "SELECT id FROM quotes WHERE symbol=? AND as_of=? AND source=?",
+            (symbol, as_of.isoformat(), source),
+        ).fetchone()
+        conn.execute(
+            "UPDATE positions SET current_price=?, updated_at=? WHERE symbol=?",
+            (price, as_of.isoformat(), symbol),
+        )
+        self._append_event(
+            conn,
+            event_id=event_id,
+            event_type="quote_corrected" if existing else "quote_observed",
+            occurred_at=as_of,
+            symbol=symbol,
+            payload={
+                "price": price,
+                "currency": currency,
+                "previous_price": float(existing["price"]) if existing else None,
+                "previous_source_ref": existing["source_ref"] if existing else None,
+            },
+            source=source,
+            source_ref=source_ref,
+        )
         return QuoteRecord(
             id=row["id"],
             symbol=symbol,
@@ -1171,6 +1188,23 @@ class PortfolioStore:
             )
             conn.commit()
         return event_id
+
+    def read_twr_inputs(self) -> tuple[list[SnapshotRecord], list[CashflowRecord]]:
+        """Read a consistent report without loading position JSON or running migrations."""
+        with self.connect(read_only=True) as conn:
+            conn.execute("BEGIN")
+            snapshots = [
+                SnapshotRecord.model_validate(dict(row))
+                for row in conn.execute("SELECT id, snapshot_date, total_value FROM snapshots ORDER BY snapshot_date, id")
+            ]
+            cashflows = [
+                CashflowRecord.model_validate(dict(row))
+                for row in conn.execute(
+                    "SELECT id, event_date, amount_usd, amount_base, flow_scope, description "
+                    "FROM cashflow_events ORDER BY event_date, id"
+                )
+            ]
+        return snapshots, cashflows
 
     def list_snapshots(self) -> list[SnapshotRecord]:
         self.ensure_schema()

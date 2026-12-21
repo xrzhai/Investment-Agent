@@ -480,3 +480,53 @@ def test_record_cashflow_and_trade_fee_annotation_are_atomic(tmp_path):
     report = summarize_realized_pnl(store)
     assert report.unallocated_fees[0].execution_refs == ["purchase"]
     assert report.stock_pnl_after_fees_by_currency == {"USD": -2}
+
+
+def test_quote_batch_is_atomic_idempotent_and_recoverable(tmp_path, monkeypatch):
+    from harness.portfolio import QuoteObservation
+
+    store = PortfolioStore(tmp_path / "test.db")
+    now = datetime.now(timezone.utc)
+    rows = [QuoteObservation(symbol=s, price=25, currency="USD", as_of=now, source="test") for s in ("X", "Y")]
+    store.set_position_baseline(symbol="X", quantity=1, avg_cost=10)
+    append = store._append_event
+
+    def fail_second(*args, **kwargs):
+        if kwargs["symbol"] == "Y":
+            raise RuntimeError("interrupted")
+        append(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_append_event", fail_second)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            store.record_quotes(rows)
+
+    assert not store.latest_quotes()
+    assert store.get_position("X").current_price == 0
+    assert [e.event_type for e in store.list_events()] == ["position_baseline"]
+    records = store.record_quotes(rows)
+    assert records == store.record_quotes(rows)
+    assert len([e for e in store.list_events() if e.event_type == "quote_observed"]) == 2
+
+
+def test_quote_batch_runs_one_schema_check_and_one_write_transaction(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from harness.portfolio import QuoteObservation
+
+    store = PortfolioStore(tmp_path / "test.db")
+    statements = []
+    connect = store.connect
+
+    @contextmanager
+    def traced(**kwargs):
+        with connect(**kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(store, "connect", traced)
+    now = datetime.now(timezone.utc)
+    store.record_quotes([
+        QuoteObservation(symbol=f"TEST{i}", price=20, currency="USD", as_of=now, source="test") for i in range(40)
+    ])
+    assert statements.count("BEGIN IMMEDIATE") == 1
+    assert statements.count("PRAGMA table_info(cashflow_events)") == 1

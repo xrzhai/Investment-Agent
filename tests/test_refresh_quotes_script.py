@@ -141,3 +141,22 @@ def test_refresh_accepts_legacy_record_argument(harness_paths, store):
     snapshot_events = [event for event in store.list_events() if event.event_type == "snapshot_recorded"]
     assert len(snapshot_events) == 1
     assert snapshot_events[0].source_ref == "refresh_quotes"
+
+
+def test_missing_response_cannot_reuse_cached_price_for_snapshot(harness_paths, store, capsys):
+    from scripts import refresh_quotes
+    assert refresh_quotes.main(["--no-record"], paths=harness_paths, client=FakeClient()) == 0
+    assert refresh_quotes.main([], paths=harness_paths, client=FakeClient(missing_symbols=("ABC",))) == 1
+    assert "ABC: missing" in capsys.readouterr().err
+    assert store.list_snapshots() == []
+    assert refresh_quotes.main([], paths=harness_paths, client=FakeClient()) == 0
+    assert len(store.list_snapshots()) == 1
+
+
+def test_preview_reports_errors_without_running_migrations(harness_paths, store, monkeypatch, capsys):
+    from scripts import refresh_quotes
+    before = store.db_path.read_bytes()
+    monkeypatch.setattr(PortfolioStore, "ensure_schema", lambda self: pytest.fail("unexpected migration"))
+    assert refresh_quotes.main(["--dry-run"], paths=harness_paths, client=FakeClient(errors=["timeout"])) == 1
+    assert "timeout" in capsys.readouterr().err
+    assert store.db_path.read_bytes() == before
